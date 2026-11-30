@@ -13,7 +13,7 @@ import qs.Ui
 // omarchy-shell would (the david.bar technique), and injects custom rows into
 // specific provider sections:
 // - Antigravity: live weekly and 5-hour remaining quota bars via
-//   ~/bin/agy-quota (aicode.googleapis.com/v1alpha:fetchQuotaStatus),
+//   ~/bin/agy-quota (aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary),
 //   replacing the stock limits column because Omarchy's packaged collector
 //   queries daily-cloudcode-pa which no longer returns Gemini buckets.
 // - Claude Code: an Account switch via ~/bin/claude-account (see
@@ -72,6 +72,7 @@ Item {
   property string hoveredEmail: ""
   property var agyQuota: null
   property double agyLastSyncMs: 0
+  property double agyLastResyncRecordMs: -1
   readonly property bool agyQuotaActive: !!agyQuota && ((agyQuota.limits && agyQuota.limits.length > 0) || String(agyQuota.status || "") !== "")
   readonly property color foreground: inner ? inner.foreground : Commons.Color.foreground
   readonly property color dim: inner ? inner.dim : Qt.darker(foreground, 1.55)
@@ -264,23 +265,44 @@ Item {
     return false
   }
 
+  function agyLimitsMatchProvider(provider, snapshot) {
+    if (!provider || !snapshot || !snapshot.limits) return false
+    var pLimits = provider.limits || []
+    var sLimits = snapshot.limits || []
+    if (pLimits.length !== sLimits.length) return false
+    // agy-quota --sync-usage writes Session before Weekly, then any scoped limits.
+    var order = { "Session": 0, "Weekly": 1 }
+    var ordered = sLimits.slice().sort(function(a, b) {
+      var oa = order[a && a.title] !== undefined ? order[a.title] : 2
+      var ob = order[b && b.title] !== undefined ? order[b.title] : 2
+      return oa - ob
+    })
+    for (var i = 0; i < pLimits.length; i++) {
+      var pl = pLimits[i]
+      var sl = ordered[i]
+      if (!pl || !sl) return false
+      if (String(pl.title || "") !== String(sl.title || "")) return false
+      if (Math.abs(Number(pl.percent) - Number(sl.percent)) > 0.0001) return false
+      if (String(pl.resetsAt || "") !== String(sl.resetsAt || "")) return false
+    }
+    return true
+  }
+
   function maybeResyncAgy() {
     var provider = providerRecord("agy")
     if (!provider) return
-    var limits = provider.limits || []
-    var allBlank = limits.length > 0
-    for (var i = 0; i < limits.length; i++) {
-      if (Number(limits[i].percent) > 0 || String(limits[i].resetsAt || "") !== "") {
-        allBlank = false
-        break
-      }
-    }
-    // Stock omarchy-agent-usage-agy writes 0% with empty resetsAt because
-    // daily-cloudcode-pa no longer returns Gemini buckets. Re-sync agy.json
-    // (served from agy-quota's 60s cache) whenever stock clobbers it.
+    // Stock omarchy-agent-usage-agy writes 0% or falls back to the 3P group
+    // because daily-cloudcode-pa no longer returns Gemini buckets. Re-sync
+    // agy.json (served from agy-quota's 60s cache) whenever stock clobbers it.
     if (!agyQuota) {
       loadAgyQuota(false)
-    } else if (allBlank && agyHasRealLimits(agyQuota) && !agyResyncTimer.running) {
+      return
+    }
+    if (!agyHasRealLimits(agyQuota) || agyLimitsMatchProvider(provider, agyQuota)) return
+    var recordStamp = Number(provider.limitsFetchedAt || 0)
+    if (recordStamp === agyLastResyncRecordMs && Date.now() - agyLastSyncMs < 30000) return
+    if (!agyResyncTimer.running) {
+      agyLastResyncRecordMs = recordStamp
       agyResyncTimer.restart()
     }
   }

@@ -21,7 +21,9 @@ def future_iso(hours):
 
 
 def quota_response(weekly_rem=0.8242, session_rem=0.9836, third_party_rem=1.0,
-                   weekly_hours=126.3, session_hours=4.5, include_gemini=True):
+                   weekly_hours=126.3, session_hours=4.5, include_gemini=True,
+                   legacy_shape=False):
+    window_key = "refreshWindowLabel" if legacy_shape else "window"
     groups = []
     if include_gemini:
         groups.append({
@@ -30,14 +32,14 @@ def quota_response(weekly_rem=0.8242, session_rem=0.9836, third_party_rem=1.0,
                 {
                     "bucketId": "gemini-weekly",
                     "displayName": "Weekly Limit Remaining",
-                    "refreshWindowLabel": "weekly",
+                    window_key: "weekly",
                     "remainingFraction": weekly_rem,
                     "resetTime": future_iso(weekly_hours),
                 },
                 {
                     "bucketId": "gemini-5h",
                     "displayName": "Five Hour Limit Remaining",
-                    "refreshWindowLabel": "5h",
+                    window_key: "5h",
                     "remainingFraction": session_rem,
                     "resetTime": future_iso(session_hours),
                 },
@@ -47,13 +49,13 @@ def quota_response(weekly_rem=0.8242, session_rem=0.9836, third_party_rem=1.0,
         {
             "bucketId": "3p-weekly",
             "displayName": "Weekly Limit Remaining",
-            "refreshWindowLabel": "weekly",
+            window_key: "weekly",
             "remainingFraction": third_party_rem,
         },
         {
             "bucketId": "3p-5h",
             "displayName": "Five Hour Limit Remaining",
-            "refreshWindowLabel": "5h",
+            window_key: "5h",
             "remainingFraction": 1.0,
         },
     ]
@@ -63,7 +65,9 @@ def quota_response(weekly_rem=0.8242, session_rem=0.9836, third_party_rem=1.0,
         "displayName": "Claude and GPT models",
         "buckets": third_party_buckets,
     })
-    return {"quotaSummary": {"groups": groups}}
+    if legacy_shape:
+        return {"quotaSummary": {"groups": groups}}
+    return {"summary": {"response": {"groups": groups}}}
 
 
 class AgyQuotaTests(unittest.TestCase):
@@ -146,11 +150,20 @@ class AgyQuotaTests(unittest.TestCase):
     def test_includes_touched_third_party_group_and_handles_omitted_zero_fraction(self):
         payload = quota_response(0.0, 0.5, third_party_rem=0.75)
         # Simulate proto3 omitting remainingFraction when 0.0.
-        del payload["quotaSummary"]["groups"][0]["buckets"][0]["remainingFraction"]
+        del payload["summary"]["response"]["groups"][0]["buckets"][0]["remainingFraction"]
         result = json.loads(self.run_cli(["--json"], lambda token: payload))
         self.assertEqual(
             [(row["title"], row["remainingFraction"], row["percent"]) for row in result["limits"]],
             [("Weekly", 0.0, 1.0), ("Session", 0.5, 0.5), ("Claude/GPT Weekly", 0.75, 0.25)],
+        )
+
+    def test_accepts_legacy_quota_summary_envelope(self):
+        payload = quota_response(0.5406, 0.8792, legacy_shape=True)
+        result = json.loads(self.run_cli(["--json"], lambda token: payload))
+        self.assertFalse(result["stale"])
+        self.assertEqual(
+            [(row["title"], row["remainingFraction"], row["percent"]) for row in result["limits"]],
+            [("Weekly", 0.5406, 0.4594), ("Session", 0.8792, 0.1208)],
         )
 
     def test_missing_gemini_group_is_rejected_not_substituted(self):
@@ -195,7 +208,7 @@ class AgyQuotaTests(unittest.TestCase):
         def throttled(token):
             calls.append(token)
             raise urllib.error.HTTPError(
-                "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus",
+                "https://aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary",
                 429, "secret-upstream-msg", {"Retry-After": "120"}, None,
             )
 

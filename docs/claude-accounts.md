@@ -114,7 +114,7 @@ wrapping: Tab does not move from this panel to its bar neighbors.
 Omarchy's packaged `omarchy-agent-usage-agy` collector queries
 `daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`, which
 no longer returns the Gemini quota group. `bin/bin/agy-quota` queries
-`aicode.googleapis.com/v1alpha:fetchQuotaStatus` read-only using Antigravity's
+`aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary` read-only using Antigravity's
 existing OAuth token, caches snapshots privately under `~/.cache/agy-quota/`
 (60-second TTL, 0600 permissions, no credentials stored), and optionally syncs
 the limits back into `~/.local/state/omarchy/agents/usage/agy.json` so the bar

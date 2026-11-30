@@ -3,9 +3,12 @@
 
 Omarchy's packaged omarchy-agent-usage-agy collector queries
 daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary, which no
-longer returns the Gemini quota group (only the 3P Claude/GPT group at 100%).
-Antigravity itself uses aicode.googleapis.com/v1alpha:fetchQuotaStatus, which
-returns both the Gemini weekly/5-hour windows and the Claude/GPT group.
+longer returns the Gemini quota group (only the 3P Claude/GPT group).
+aicode.googleapis.com/v1alpha:fetchQuotaStatus only reports the legacy Gemini
+Flash/Pro buckets at 100% remaining, missing Gemini 4 usage.
+aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary returns the live
+Antigravity quota summary (both the Gemini weekly/5-hour windows and the
+Claude/GPT group).
 
   agy-quota [--json] [--force] [--sync-usage]
 
@@ -31,7 +34,7 @@ import time
 import urllib.error
 import urllib.request
 
-QUOTA_ENDPOINT = "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus"
+QUOTA_ENDPOINT = "https://aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary"
 CACHE_SECONDS = 60
 RETRY_SECONDS = 60
 MAX_RESPONSE_BYTES = 1024 * 1024
@@ -299,9 +302,13 @@ def is_gemini_group(group):
 def parse_quota_status(payload):
     if not isinstance(payload, dict) or "error" in payload:
         raise ValueError("invalid quota response")
-    summary = payload.get("quotaSummary")
+    summary = payload.get("summary")
+    if isinstance(summary, dict) and isinstance(summary.get("response"), dict):
+        summary = summary["response"]
+    elif not isinstance(summary, dict):
+        summary = payload.get("quotaSummary")
     if not isinstance(summary, dict):
-        raise ValueError("missing quotaSummary")
+        raise ValueError("missing quota summary")
     raw_groups = summary.get("groups")
     if not isinstance(raw_groups, list) or len(raw_groups) > 16:
         raise ValueError("invalid quota groups")
