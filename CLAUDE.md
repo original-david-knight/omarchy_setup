@@ -219,8 +219,9 @@ Ghostty's font family and size (pt converted to px) into the app's
 `settings.json`. Herdr's sidebar text only grows with `zoom`, so the script
 sets `zoom` to the terminal px divided by 21.33 (never below 1) and divides it back
 out of the terminal `font_size`; the desktop gets 2. It also writes the active Omarchy palette to
-`themes/omarchy.json`. `stow_all.sh` runs it and installs it as a `theme-set`
-hook. The app reloads these files live; `herdr-app status` reports file errors.
+`themes/omarchy.json`. `stow_all.sh` runs it, and a stowed bash `theme-set`
+hook (`omarchy/.config/omarchy/hooks/theme-set.d/`) reruns it; Omarchy runs
+hooks with `bash`, so the Python helper cannot be the hook itself. The app reloads these files live; `herdr-app status` reports file errors.
 
 Hyprland's Ctrl+media-Next and Shift+media-Next keys (next workspace, next
 agent) run `herdr-tmux`. While a `herdr-app` window is open, it sends them to the

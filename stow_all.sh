@@ -210,9 +210,9 @@ configure_herdr_app() {
   fi
 
   # The Herdr desktop app draws its own terminals, so copy Ghostty's font and
-  # the active Omarchy palette into it now and after every theme change.
-  HOME="$target_home" XDG_CONFIG_HOME="$target_home/.config" \
-    omarchy hook install theme-set "$sync_script"
+  # the active Omarchy palette into it now. The omarchy package stows a bash
+  # theme-set hook that reruns this after every theme change; the Python
+  # helper itself cannot be a hook, because omarchy-hook runs hooks with bash.
   HOME="$target_home" XDG_CONFIG_HOME="$target_home/.config" "$sync_script"
 }
 

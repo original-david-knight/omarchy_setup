@@ -1,0 +1,5 @@
+#!/bin/bash
+# omarchy-hook runs every hook with `bash <file>` and ignores the shebang, so
+# the Python helper cannot be installed as the hook itself: bash would run its
+# `import json` line as ImageMagick's screenshot tool and wait for a click.
+exec python3 "$HOME/bin/sync-herdr-app-config" "$@"
