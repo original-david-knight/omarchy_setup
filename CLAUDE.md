@@ -129,8 +129,9 @@ enabled by `activate.sh`) protects the Herdr app's sessions. Every app pane
 runs in one `hc-hold-*.service` unit, and systemd-oomd kills a whole unit, so
 one runaway process used to take every session with it. The guard trips at
 85% memory with 75% swap, or sustained memory pressure, and kills only the
-largest pane process. `herdr-oom-guard check` shows the state and the would-be
-victim. See `docs/herdr-oom-guard.md`.
+largest pane job (one command or agent tool call, across scopes). It also warns
+when the RAM-backed `/tmp` passes 8 GiB. `herdr-oom-guard check` shows the state
+and the would-be victim. See `docs/herdr-oom-guard.md`.
 
 `tailscale-keepalive` (`bin`, run by `tailscale-keepalive.service` in
 `desktop`, enabled by `activate.sh`) keeps the machine on the tailnet, since

@@ -1,5 +1,5 @@
 [Unit]
-Description=Kill the largest Herdr pane process before systemd-oomd kills every pane
+Description=Kill the largest Herdr pane job before systemd-oomd kills every pane
 Documentation=file://%h/omarchy_setup/docs/herdr-oom-guard.md
 
 [Service]

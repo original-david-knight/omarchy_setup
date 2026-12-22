@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Kill the single biggest process in the Herdr app's panes before systemd-oomd
+"""Kill the single biggest job in the Herdr app's panes before systemd-oomd
 kills all of them.
 
 Every pane of the Herdr desktop app runs inside one transient unit,
@@ -7,7 +7,12 @@ hc-hold-*.service, under app.slice. systemd-oomd watches app.slice and, when
 memory and swap pass 90% (or memory pressure stays above 50% for 20 s), it
 kills the whole biggest unit: every pane, every agent session. This guard
 watches the same signals with lower thresholds and, when they trip, kills only
-the process in a holder unit with the largest resident plus swapped memory.
+the job using the most memory. A job is one pane command or one agent tool
+call with everything it started, including processes that moved to a scope of
+their own. An agent session is never killed as a group, only process by process.
+
+It also warns when files in a RAM-backed /tmp grow large, because no kill can
+free those.
 
     herdr-oom-guard run     watch and act (herdr-oom-guard.service)
     herdr-oom-guard check   print the current state and would-be victim
@@ -23,6 +28,7 @@ import signal
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 CGROUP_ROOT = Path(os.environ.get("HERDR_OOM_GUARD_CGROUP_ROOT", "/sys/fs/cgroup"))
 PROC = Path(os.environ.get("HERDR_OOM_GUARD_PROC", "/proc"))
@@ -37,9 +43,31 @@ PRESSURE_SECONDS = 5
 # Do not kill anything smaller than this: it would not save the session.
 MIN_VICTIM_BYTES = 512 * 1024 * 1024
 POLL_SECONDS = 1
-TERM_GRACE_SECONDS = 5
+TERM_GRACE_SECONDS = 2
 COOLDOWN_SECONDS = 15
+NO_VICTIM_LOG_SECONDS = 60
 PROTECTED_COMMS = {"herdr-core"}
+AGENT_COMMS = {"claude", "codex", "agy"}
+
+TMP = Path(os.environ.get("HERDR_OOM_GUARD_TMP", "/tmp"))
+TMP_WARN_BYTES = int(float(os.environ.get("HERDR_OOM_GUARD_TMP_WARN_GIB", "8")) * 2**30)
+TMP_POLL_SECONDS = 30
+
+
+class Process(NamedTuple):
+    pid: int
+    ppid: int
+    pgid: int
+    sid: int
+    comm: str
+
+
+class Victim(NamedTuple):
+    key: tuple
+    pids: list
+    size: int
+    comm: str
+    cmdline: str
 
 
 def app_slice(uid=None):
@@ -87,31 +115,147 @@ def full_pressure():
     return 0.0
 
 
+def processes():
+    """Every live process by pid; zombies hold no memory and are left out."""
+    found = {}
+    for path in PROC.iterdir():
+        if not path.name.isdigit():
+            continue
+        try:
+            head, _, tail = (path / "stat").read_text(errors="replace").rpartition(")")
+        except OSError:
+            continue
+        state, ppid, pgid, sid = tail.split()[:4]
+        if state not in "ZX":
+            pid = int(path.name)
+            found[pid] = Process(pid, int(ppid), int(pgid), int(sid), head.partition("(")[2])
+    return found
+
+
 def footprint(pid):
-    """(bytes, comm, cmdline) for a process, or None once it has gone."""
+    """Bytes that killing the process would free. File-backed pages are left out:
+    they are shared, so a group of browser processes would count them many times."""
     try:
-        sizes = read_kb_fields(PROC / str(pid) / "status", {"VmRSS", "VmSwap"})
-        comm = (PROC / str(pid) / "comm").read_text().strip()
-        raw = (PROC / str(pid) / "cmdline").read_bytes()
+        sizes = read_kb_fields(PROC / str(pid) / "status", {"RssAnon", "VmSwap"})
     except (OSError, ValueError):
-        return None
-    cmdline = raw.replace(b"\0", b" ").decode(errors="replace").strip() or f"[{comm}]"
-    return sizes.get("VmRSS", 0) + sizes.get("VmSwap", 0), comm, cmdline
+        return 0
+    return sizes.get("RssAnon", 0) + sizes.get("VmSwap", 0)
+
+
+def command_line(proc):
+    try:
+        raw = (PROC / str(proc.pid) / "cmdline").read_bytes()
+    except OSError:
+        raw = b""
+    return raw.replace(b"\0", b" ").decode(errors="replace").strip() or f"[{proc.comm}]"
+
+
+def pane_jobs():
+    """The processes the panes started, grouped into jobs.
+
+    systemd-run and Chromium move a job's processes out of the holder unit, but
+    they keep their session ID or their parent, so both are followed."""
+    procs = processes()
+    held = {pid for pid in holder_pids() if pid in procs}
+    sessions = {procs[pid].sid for pid in held}
+    children = {}
+    for proc in procs.values():
+        children.setdefault(proc.ppid, []).append(proc.pid)
+    members, todo = set(), [p.pid for p in procs.values() if p.pid in held or p.sid in sessions]
+    while todo:
+        pid = todo.pop()
+        if pid not in members:
+            members.add(pid)
+            todo.extend(children.get(pid, ()))
+
+    def is_shell(pid):
+        proc = procs.get(pid)
+        parent = procs.get(proc.ppid) if proc else None
+        return bool(parent and parent.comm in PROTECTED_COMMS)
+
+    def job_key(pid):
+        # Climb to the process that the pane's shell or an agent started.
+        while not is_shell(pid):
+            parent = procs[pid].ppid
+            if parent not in members or is_shell(parent) or procs[parent].comm in AGENT_COMMS:
+                break
+            pid = parent
+        # Commands typed in a pane share its session; an agent's tool call has its own.
+        proc = procs[pid]
+        return ("group", proc.pgid) if is_shell(proc.sid) else ("session", proc.sid)
+
+    jobs = {}
+    for pid in members:
+        if procs[pid].comm not in PROTECTED_COMMS and pid != os.getpid():
+            jobs.setdefault(job_key(pid), []).append(procs[pid])
+    # Killing an agent's whole group would end the session over one leaking helper.
+    split = {}
+    for key, job in jobs.items():
+        if any(proc.comm in AGENT_COMMS for proc in job):
+            split.update({("process", proc.pid): [proc] for proc in job})
+        else:
+            split[key] = job
+    return split
 
 
 def pick_victim():
     best = None
-    for pid in holder_pids():
-        if pid == os.getpid():
-            continue
-        found = footprint(pid)
-        if not found or found[1] in PROTECTED_COMMS:
-            continue
-        if best is None or found[0] > best[1]:
-            best = (pid, *found)
-    if best is None or best[1] < MIN_VICTIM_BYTES:
+    for key, job in pane_jobs().items():
+        sizes = {proc.pid: footprint(proc.pid) for proc in job}
+        total = sum(sizes.values())
+        if total >= MIN_VICTIM_BYTES and (best is None or total > best[0]):
+            best = (total, key, job, sizes)
+    if best is None:
         return None
-    return best
+    total, key, job, sizes = best
+    biggest = max(job, key=lambda proc: sizes[proc.pid])
+    return Victim(key, sorted(sizes), total, biggest.comm, command_line(biggest))
+
+
+def describe(victim):
+    count = len(victim.pids)
+    what = f"pid {victim.pids[0]}" if count == 1 else f"{count} processes of {victim.key[0]} {victim.key[1]}"
+    return f"{what} ({victim.comm}, {gib(victim.size)}): {victim.cmdline}"
+
+
+def tmp_usage():
+    """Bytes of files in TMP, or 0 when it is on disk."""
+    try:
+        mounts = [line.split()[1:3] for line in (PROC / "mounts").read_text().splitlines()]
+        if [str(TMP), "tmpfs"] not in mounts:
+            return 0
+        stat = os.statvfs(TMP)
+    except OSError:
+        return 0
+    return (stat.f_blocks - stat.f_bfree) * stat.f_frsize
+
+
+def tmp_largest():
+    """The three largest entries in TMP, as text."""
+    try:
+        out = subprocess.run(["du", "-xa", "--max-depth=1", "-B1", str(TMP)], timeout=20,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    rows = [line.split("\t", 1) for line in out.splitlines()]
+    rows = sorted(((int(size), path) for size, path in rows if path != str(TMP)), reverse=True)
+    return ", ".join(f"{path} {gib(size)}" for size, path in rows[:3])
+
+
+class TmpWatch:
+    """Warns when TMP passes the limit, and again each time it grows by half the limit."""
+
+    def __init__(self):
+        self.next_warning = TMP_WARN_BYTES
+
+    def due(self, used):
+        if used < TMP_WARN_BYTES:
+            self.next_warning = TMP_WARN_BYTES
+            return False
+        if used < self.next_warning:
+            return False
+        self.next_warning = used + TMP_WARN_BYTES // 2
+        return True
 
 
 def gib(size):
@@ -128,20 +272,24 @@ def notify(summary, body):
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def kill(pid):
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
+def signal_all(pids, signum):
+    for pid in pids:
+        try:
+            os.kill(pid, signum)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def kill(victim):
+    signal_all(victim.pids, signal.SIGTERM)
     deadline = time.monotonic() + TERM_GRACE_SECONDS
     while time.monotonic() < deadline:
-        if footprint(pid) is None:
-            return
+        if not processes().keys() & set(victim.pids):
+            break
         time.sleep(0.2)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
+    # Look the job up again: it may have started more processes, or lost its parent.
+    left = pane_jobs().get(victim.key, [])
+    signal_all([proc.pid for proc in left], signal.SIGKILL)
 
 
 class Trigger:
@@ -165,22 +313,35 @@ class Trigger:
 def run():
     log(f"watching {app_slice()}/{HOLDER_GLOB}: act at memory {MEM_LIMIT:.0%} + swap "
         f"{SWAP_LIMIT:.0%}, or full pressure {PRESSURE_LIMIT:.0f}% for {PRESSURE_SECONDS} s")
-    trigger = Trigger()
+    trigger, tmp_watch = Trigger(), TmpWatch()
+    next_tmp_check = next_no_victim_log = 0
     while True:
+        now = time.monotonic()
         mem, swap = memory_state()
-        why = trigger.reason(mem, swap, full_pressure(), time.monotonic())
+        why = trigger.reason(mem, swap, full_pressure(), now)
         if why:
             victim = pick_victim()
             if victim:
-                pid, size, comm, cmdline = victim
-                log(f"{why}: killing pid {pid} ({comm}, {gib(size)}): {cmdline}")
-                notify(f"Killed {comm} ({gib(size)})",
-                       f"Memory nearly exhausted ({why}). Killed the largest Herdr pane process to "
-                       f"save the other sessions:\n{cmdline[:300]}")
-                kill(pid)
+                log(f"{why}: killing {describe(victim)}")
+                kill(victim)
+                notify(f"Killed {victim.comm} ({gib(victim.size)})",
+                       f"Memory nearly exhausted ({why}). Killed the largest Herdr pane job to "
+                       f"save the other sessions:\n{victim.cmdline[:300]}")
                 trigger.pressure_since = None
                 time.sleep(COOLDOWN_SECONDS)
                 continue
+            if now >= next_no_victim_log:
+                next_no_victim_log = now + NO_VICTIM_LOG_SECONDS
+                log(f"{why}: no pane job over {gib(MIN_VICTIM_BYTES)} to kill; "
+                    f"{TMP} holds {gib(tmp_usage())}")
+        elif now >= next_tmp_check:
+            next_tmp_check = now + TMP_POLL_SECONDS
+            used = tmp_usage()
+            if tmp_watch.due(used):
+                largest = tmp_largest()
+                log(f"{TMP} holds {gib(used)} of RAM and swap; largest: {largest}")
+                notify(f"{TMP} is using {gib(used)} of memory",
+                       f"Files there stay in RAM or swap until deleted. Largest: {largest}")
         time.sleep(POLL_SECONDS)
 
 
@@ -188,14 +349,14 @@ def check():
     mem, swap = memory_state()
     print(f"memory used {mem:.0%} (limit {MEM_LIMIT:.0%}), swap used {swap:.0%} "
           f"(limit {SWAP_LIMIT:.0%}), full pressure {full_pressure():.1f}% (limit {PRESSURE_LIMIT:.0f}%)")
+    print(f"{TMP} holds {gib(tmp_usage())} of memory (warns at {gib(TMP_WARN_BYTES)})")
     units = sorted(p.name for p in app_slice().glob(HOLDER_GLOB))
     print(f"holder units: {', '.join(units) or 'none'}")
     victim = pick_victim()
     if victim:
-        pid, size, comm, cmdline = victim
-        print(f"would kill: pid {pid} ({comm}, {gib(size)}): {cmdline[:200]}")
+        print(f"would kill: {describe(victim)[:300]}")
     else:
-        print(f"would kill: nothing (no pane process over {gib(MIN_VICTIM_BYTES)})")
+        print(f"would kill: nothing (no pane job over {gib(MIN_VICTIM_BYTES)})")
 
 
 def main(argv):

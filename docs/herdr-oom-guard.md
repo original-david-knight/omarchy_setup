@@ -18,11 +18,22 @@ trips when either:
 - memory is at least 85% used **and** swap at least 75% used, or
 - `app.slice` full memory pressure (avg10) is at least 30% for 5 seconds.
 
-It then picks the process in any `hc-hold-*.service` cgroup with the largest
-`VmRSS + VmSwap`, skipping `herdr-core` itself and anything under 512 MiB.
-It sends that process SIGTERM, then SIGKILL after 5 seconds, and waits 15
-seconds before it acts again. The service runs in `session.slice`, outside
-the slice that systemd-oomd kills from.
+It then kills the pane **job** using the most memory (anonymous plus swapped).
+A job is one command typed in a pane, or one agent tool call, with everything
+it started. `systemd-run --scope` and Chromium move processes out of the holder
+unit; the guard still finds them by session ID and parent. On 2026-12-22 a
+render benchmark did both, used 15.4 GB across many small processes, and an
+earlier version that looked only at single processes in the holder unit missed it.
+
+An agent (`claude`, `codex`, `agy`) and its helpers are never treated as one
+job: only the largest single process among them can be picked. `herdr-core` and
+jobs under 512 MiB are skipped. The job gets SIGTERM, then SIGKILL after 2
+seconds, and the guard waits 15 seconds before it acts again. The service runs
+in `session.slice`, outside the slice that systemd-oomd kills from.
+
+`/tmp` is a tmpfs, so files there use RAM and swap until they are deleted, and
+no kill frees them. The guard sends a notification naming the largest entries
+when `/tmp` passes 8 GiB, and again for each further 4 GiB. It never deletes files.
 
 Every kill is logged with the victim's full command line and shown as a
 critical desktop notification. That record shows which job was leaking.
@@ -37,7 +48,7 @@ python3 -m unittest tests.test_herdr_oom_guard
 
 Thresholds can be overridden with `HERDR_OOM_GUARD_MEM_LIMIT`,
 `HERDR_OOM_GUARD_SWAP_LIMIT` (fractions) and `HERDR_OOM_GUARD_PRESSURE_LIMIT`
-(percent) in a drop-in for the service.
+(percent), and the `/tmp` warning with `HERDR_OOM_GUARD_TMP_WARN_GIB`, in a drop-in for the service.
 
 Panes of the herdr TUI under tmux are separate `tmux-spawn-*.scope` units, so
 systemd-oomd already kills them one at a time. The guard does not watch them.
