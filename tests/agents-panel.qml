@@ -22,6 +22,8 @@ ShellRoot {
     }
     return null
   }
+  function status(email) { return named(panel.accountRow, "signInStatus:" + email) }
+  function day(ms) { return Qt.formatDateTime(new Date(ms), "MMM d") }
 
   Window {
     id: window
@@ -39,7 +41,9 @@ ShellRoot {
       try {
         test.check(++test.ticks < 300, "Agents test timed out at step " + test.step)
         if (test.step === 0) {
-          if (!panel.inner || panel.inner.providers.length === 0) return
+          if (!panel.inner || panel.inner.providers.length === 0 || panel.accounts.length !== 2) return
+          test.check(test.named(panel, "signInAlert").visible,
+                     "A sign-in that ends soon does not show on the closed panel's bar icon")
           panel.open()
           test.step = 1
         } else if (test.step === 1) {
@@ -157,6 +161,18 @@ ShellRoot {
                      && codexMeter.height === agyWeeklyMeter.height,
                      "Quota bars do not share the same height across providers")
 
+          var ends = JSON.parse(Quickshell.env("AGENTS_TEST_SIGN_IN_ENDS"))
+          var statusA = test.status("a@example.com")
+          var statusB = test.status("b@example.com")
+          test.check(statusA.visible && statusA.text === "Signed in until " + test.day(ends.later),
+                     "Current sign-in status is wrong: " + statusA.text)
+          test.check(statusB.visible && statusB.text === "Sign-in ends " + test.day(ends.soon) + ", in 4 days",
+                     "Ending sign-in status is wrong: " + statusB.text)
+          test.check(String(statusA.color) === String(panel.dim) && Qt.colorEqual(statusB.color, panel.urgent),
+                     "Only the ending sign-in should be urgent")
+          test.check(statusA.width >= statusA.implicitWidth && statusB.width >= statusB.implicitWidth,
+                     "Sign-in status is cut off")
+
           if (Quickshell.env("AGENTS_TEST_SEPARATE_POPUP") === "1") {
             test.check(row.QsWindow.window !== window, "Account row stayed in the bar window")
             test.check(agyRow.QsWindow.window !== window, "Antigravity row stayed in the bar window")
@@ -192,11 +208,14 @@ ShellRoot {
           if (!test.screenshotDone || !test.agyScreenshotDone) return
           test.step = 4
         } else if (test.step === 4) {
+          test.named(panel.accountRow, "signInRenew:b@example.com").clicked()
+          panel.open()
           panel.useAccount(panel.accounts[1])
           test.step = 5
         } else if (test.step === 5) {
           if (panel.switching || !panel.accounts[1].active) return
           test.check(!panel.accounts[0].active, "Old account still marked active")
+          test.check(!test.named(panel, "signInAlert").visible, "Bar icon alerts though every sign-in is current")
           test.staleSection = panel.accountRow.parent
           test.staleAgySection = panel.agyQuotaRow.parent
           test.staleCodexSection = panel.codexQuotaRow.parent
@@ -221,6 +240,23 @@ ShellRoot {
                      "Antigravity quota row was not placed in the rebuilt Antigravity section")
           test.check(codexAgain.parent !== test.staleCodexSection && codexAgain.parent.provider.providerId === "codex",
                      "Codex quota row was not placed in the rebuilt Codex section")
+
+          var past = Date.now() - 86400000
+          panel.accounts = [
+            { email: "c@example.com", active: false, signInState: "expired", signInExpiresAt: past },
+            { email: "d@example.com", active: true, signInState: "overdue", signInExpiresAt: past + 864000000 }]
+          test.check(test.named(panel, "signInAlert").visible, "Bar icon does not alert for an expired sign-in")
+          test.check(test.status("c@example.com").text === "Sign-in expired " + test.day(past),
+                     "Expired sign-in status is wrong: " + test.status("c@example.com").text)
+          test.check(test.status("d@example.com").text === "Renewal overdue",
+                     "Overdue sign-in status is wrong: " + test.status("d@example.com").text)
+          test.check(Qt.colorEqual(test.status("c@example.com").color, panel.urgent)
+                     && Qt.colorEqual(test.status("d@example.com").color, panel.urgent),
+                     "Expired and overdue sign-ins should be urgent")
+          test.named(panel.accountRow, "accountButton:c@example.com").clicked()
+          test.check(!panel.opened, "Panel stayed open over the sign-in terminal")
+          panel.addAccount()
+          test.step = 8
           console.log("AGENTS PANEL TEST PASSED")
           Qt.quit()
         }

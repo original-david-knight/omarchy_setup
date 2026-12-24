@@ -16,9 +16,10 @@ import qs.Ui
 //   ~/bin/agy-quota (aicode.googleapis.com/v1alpha/remote:getUserQuotaSummary),
 //   replacing the stock limits column because Omarchy's packaged collector
 //   queries daily-cloudcode-pa which no longer returns Gemini buckets.
-// - Claude Code: an Account switch via ~/bin/claude-account (see
-//   docs/claude-accounts.md) plus unified remaining-quota bars in the theme's
-//   orange color, replacing the stock used-quota bars.
+// - Claude Code: an Account switch and the state of each account's sign-in via
+//   ~/bin/claude-account (see docs/claude-accounts.md), plus unified
+//   remaining-quota bars in the theme's orange color, replacing the stock
+//   used-quota bars. A dot on the bar icon says that a sign-in needs a look.
 // - Codex: unified remaining-quota bars in the theme's magenta color,
 //   replacing the stock used-quota bars while keeping reset-credit info.
 //
@@ -66,7 +67,10 @@ Item {
   readonly property string agyCli: (Quickshell.env("HOME") || "") + "/bin/agy-quota"
   property var accounts: []
   property string accountError: ""
+  readonly property bool signInAlert: accounts.some(function(account) { return account.signInState !== "current" })
   property bool switching: false
+  // A list asked for while one runs, which may have read the state before a switch.
+  property bool listAgain: false
   property var quotaSnapshots: ({})
   property string quotaRequestEmail: ""
   property string hoveredEmail: ""
@@ -157,15 +161,17 @@ Item {
   // ------------------------------------------------------------- accounts
 
   function listAccounts() {
-    if (!listProcess.running) listProcess.running = true
+    if (listProcess.running) listAgain = true
+    else listProcess.running = true
   }
 
   function useAccount(account) {
-    if (account.active || switching) return
-    if (account.signInExpired) {
-      addAccount()
+    if (switching) return
+    if (account.signInState === "expired") {
+      signIn(account.email)
       return
     }
+    if (account.active) return
     accountError = ""
     switching = true
     useProcess.command = [cli, "use", account.email]
@@ -173,10 +179,25 @@ Item {
   }
 
   // Signing in is a browser round trip with prompts, so it gets a terminal.
-  function addAccount() {
+  function runInTerminal(args) {
     Quickshell.execDetached(["omarchy-launch-terminal", "bash", "-lc",
-      'exec "$HOME/bin/claude-account" add; read -rp "Press Enter to close."', "claude-account"])
+      '"$HOME/bin/claude-account" "$@"; read -rp "Press Enter to close."', "claude-account"].concat(args))
     agents.close()
+  }
+
+  function addAccount() { runInTerminal(["add"]) }
+  function signIn(email) { runInTerminal(["signin", email]) }
+
+  function signInStatus(account) {
+    if (account.signInState === "overdue") return "Renewal overdue"
+    if (!(account.signInExpiresAt > 0)) return "Signed in"
+    var ends = new Date(account.signInExpiresAt)
+    var date = Qt.formatDateTime(ends, "MMM d")
+    if (account.signInState === "expired") return "Sign-in expired " + date
+    if (account.signInState === "current") return "Signed in until " + date
+    var today = new Date(inner ? inner.nowMs : Date.now())
+    var days = Math.round((new Date(ends).setHours(0, 0, 0, 0) - today.setHours(0, 0, 0, 0)) / 86400000)
+    return "Sign-in ends " + date + ", " + (days < 1 ? "today" : days === 1 ? "tomorrow" : "in " + days + " days")
   }
 
   function shortName(email) {
@@ -216,7 +237,7 @@ Item {
 
   function accountTooltip(account) {
     var heading = account.email + (account.plan ? " · " + account.plan : "")
-    if (account.signInExpired) return heading + "\nSign-in expired. Use + Add to sign in again."
+    if (account.signInState === "expired") return heading + "\n" + signInStatus(account) + "\nClick to sign in again."
     if (account.active) return heading + "\nCurrent account"
     var snapshot = quotaSnapshots[account.email]
     if (!snapshot) return heading + "\nChecking allowance…"
@@ -517,6 +538,11 @@ Item {
   Process {
     id: listProcess
     command: [agents.cli, "list", "--json"]
+    onRunningChanged: {
+      if (running || !agents.listAgain) return
+      agents.listAgain = false
+      Qt.callLater(agents.listAccounts)
+    }
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -592,6 +618,15 @@ Item {
     onTriggered: agents.loadQuota(agents.hoveredEmail)
   }
 
+  // An alert is rechecked each minute, so the dot goes soon after a Renew.
+  Timer {
+    interval: agents.opened || agents.signInAlert ? 60000 : 1800000
+    repeat: true
+    running: true
+    triggeredOnStart: true
+    onTriggered: agents.listAccounts()
+  }
+
   Timer {
     id: agyResyncTimer
     interval: 1000
@@ -607,6 +642,19 @@ Item {
   }
 
   // ------------------------------------------------------------ components
+
+  Rectangle {
+    objectName: "signInAlert"
+    z: 1
+    visible: agents.signInAlert
+    anchors.centerIn: parent
+    anchors.horizontalCenterOffset: Style.bar.iconSize / 2
+    anchors.verticalCenterOffset: -Style.bar.iconSize / 2
+    width: Style.space(6)
+    height: width
+    radius: width / 2
+    color: agents.urgent
+  }
 
   component QuotaBars: Column {
     id: quotaList
@@ -815,7 +863,7 @@ Item {
               required property var modelData
               objectName: "accountButton:" + modelData.email
               width: accountButtons.cellWidth
-              text: agents.shortName(modelData.email) + (modelData.signInExpired ? " ⟳" : "")
+              text: agents.shortName(modelData.email) + (modelData.signInState === "expired" ? " ⟳" : "")
               tooltipText: agents.accountTooltip(modelData)
               selected: modelData.active
               bordered: true
@@ -824,7 +872,7 @@ Item {
               fontSize: Style.font.bodySmall
               verticalPadding: Style.spacing.controlPaddingY
               onHovered: function(isHovered) {
-                if (isHovered && !modelData.active && !modelData.signInExpired)
+                if (isHovered && !modelData.active && modelData.signInState !== "expired")
                   agents.loadQuota(modelData.email)
                 else if (!isHovered && agents.hoveredEmail === modelData.email)
                   agents.hoveredEmail = ""
@@ -836,13 +884,69 @@ Item {
           Button {
             width: accountButtons.cellWidth
             text: "+ Add"
-            tooltipText: "Sign in another Claude account"
+            tooltipText: "Sign in another Claude account. The current one stays in use."
             bordered: true
             foreground: agents.foreground
             fontFamily: agents.fontFamily
             fontSize: Style.font.bodySmall
             verticalPadding: Style.spacing.controlPaddingY
             onClicked: agents.addAccount()
+          }
+        }
+
+        Repeater {
+          model: agents.accounts
+
+          Item {
+            id: signInRow
+            required property var modelData
+            objectName: "signInRow:" + modelData.email
+            width: parent ? parent.width : 0
+            implicitHeight: renewButton.implicitHeight
+
+            Text {
+              id: signInName
+              anchors.left: parent.left
+              anchors.verticalCenter: parent.verticalCenter
+              width: Math.round(parent.width * 0.3)
+              textFormat: Text.PlainText
+              text: agents.shortName(signInRow.modelData.email)
+              color: agents.foreground
+              font.family: agents.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            Text {
+              objectName: "signInStatus:" + signInRow.modelData.email
+              anchors.left: signInName.right
+              anchors.leftMargin: Style.spacing.md
+              anchors.right: renewButton.left
+              anchors.rightMargin: Style.spacing.md
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: agents.signInStatus(signInRow.modelData)
+              color: signInRow.modelData.signInState === "current" ? agents.dim : agents.urgent
+              font.family: agents.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            Button {
+              id: renewButton
+              objectName: "signInRenew:" + signInRow.modelData.email
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              text: "Renew"
+              tooltipText: "Sign in again as " + signInRow.modelData.email
+              bordered: true
+              foreground: agents.foreground
+              fontFamily: agents.fontFamily
+              fontSize: Style.font.caption
+              horizontalPadding: Style.spacing.md
+              verticalPadding: Style.spacing.xs
+              onClicked: agents.signIn(signInRow.modelData.email)
+            }
           }
         }
       }

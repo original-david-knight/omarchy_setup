@@ -9,16 +9,22 @@ session, headless run, and the bar's usage meters follow the chosen account.
 Settings, transcripts, MCP sign-ins and everything else in ~/.claude stay
 shared.
 
-  claude-account list [--json]   saved accounts; the live one is marked
+  claude-account list [--json]   saved accounts and the state of each sign-in
   claude-account usage <account> --json  that account's quota snapshot
   claude-account use <account>   switch (an email, or a unique prefix of one)
-  claude-account add             save the current login, then sign in another
+  claude-account signin <account>  renew an account's sign-in in the browser
+  claude-account add             sign in another account and save it
   claude-account save            save the current login
 
 Running sessions refresh their own tokens and may write their account back
 over a switch. Every save is therefore filed under the account the live token
 actually belongs to, asked of Anthropic's profile endpoint, never under the
 account last chosen, so a late write can not overwrite another account's slot.
+
+Everything App's pm keeps a login per account in ~/.claude-accounts/<name>/ and
+renews it. A slot here goes stale at pm's next renewal, so an account's login
+is always read as the freshest copy on the machine, and an account pm holds is
+never renewed here: a refresh token can be spent only once.
 See docs/claude-accounts.md.
 """
 import contextlib
@@ -29,10 +35,12 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import urllib.error
 import urllib.request
 
@@ -44,6 +52,10 @@ IDENTITY_CACHE_SECONDS = 300
 USAGE_CACHE_SECONDS = 300
 USAGE_RETRY_SECONDS = 60
 MAX_RESPONSE_BYTES = 1024 * 1024
+EXPIRING_MS = 5 * 86_400_000
+# pm renews two hours early, so a token this long past its expiry means that
+# it could not.
+OVERDUE_MS = 600_000
 HOME = Path.home()
 
 
@@ -84,6 +96,11 @@ def read_json(path, fallback=None):
         return fallback
 
 
+def read_object(path):
+    data = read_json(path)
+    return data if isinstance(data, dict) else {}
+
+
 def write_json(path, data, mode=0o600):
     """Replace path atomically, keeping a symlinked target in place."""
     target = path.resolve()
@@ -111,22 +128,98 @@ def slot_path(email):
     return state_dir() / f"{email.lower()}.json"
 
 
+class Login(NamedTuple):
+    """One place that holds an account's login."""
+    credentials: Path
+    uuid: str
+    oauth: dict
+
+
+def login_in(credentials, profile=None):
+    oauth = read_object(credentials).get("claudeAiOauth")
+    oauth = oauth if isinstance(oauth, dict) else {}
+    return Login(credentials, account_uuid(oauth, profile), oauth)
+
+
+def account_uuid(oauth, profile=None):
+    for source in (oauth, profile):
+        uuid = source.get("accountUuid") if isinstance(source, dict) else None
+        if isinstance(uuid, str) and uuid:
+            return uuid
+    return ""
+
+
+def folder_logins():
+    """The logins pm keeps and renews, emptied ones included."""
+    return [login_in(path, read_object(path.parent / ".claude.json").get("oauthAccount"))
+            for path in sorted((HOME / ".claude-accounts").glob("[a-z0-9]*/.credentials.json"))]
+
+
+def has_token(oauth):
+    return isinstance(oauth.get("accessToken"), str) and bool(oauth["accessToken"])
+
+
+def millis(oauth, key):
+    value = oauth.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0
+    return int(value)
+
+
 def saved_accounts():
+    """Every saved account, with the freshest login the machine has for it."""
+    folders = folder_logins()
+    # The live profile can describe another account, so only the token's own
+    # word counts here.
+    live = login_in(credentials_path())
     accounts = []
     for path in sorted(state_dir().glob("*.json")):
-        data = read_json(path)
-        if isinstance(data, dict) and isinstance(data.get("claudeAiOauth"), dict) and data.get("email"):
-            accounts.append(data)
+        slot = read_object(path)
+        email, oauth, profile = slot.get("email"), slot.get("claudeAiOauth"), slot.get("oauthAccount")
+        if not isinstance(email, str) or not email or not isinstance(oauth, dict):
+            continue
+        profile = profile if isinstance(profile, dict) else None
+        uuid = account_uuid(oauth, profile)
+        copies = [login.oauth for login in (live, *folders) if uuid and login.uuid == uuid]
+        usable = [copy for copy in (oauth, *copies) if has_token(copy)]
+        accounts.append({
+            "email": email,
+            "uuid": uuid,
+            "claudeAiOauth": max(usable, key=lambda o: millis(o, "expiresAt"), default=oauth),
+            "oauthAccount": profile,
+            "tokens": {token_key(copy) for copy in usable},
+            "pmRenews": any(uuid and folder.uuid == uuid for folder in folders),
+        })
     return accounts
 
 
+def write_slot(email, oauth, profile):
+    write_json(slot_path(email), {
+        "email": email,
+        "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "claudeAiOauth": oauth,
+        "oauthAccount": profile,
+    })
+
+
+def sign_in_state(account, now_ms):
+    ends = millis(account["claudeAiOauth"], "refreshTokenExpiresAt")
+    if 0 < ends <= now_ms:
+        return "expired"
+    if account["pmRenews"] and millis(account["claudeAiOauth"], "expiresAt") < now_ms - OVERDUE_MS:
+        return "overdue"
+    if 0 < ends <= now_ms + EXPIRING_MS:
+        return "expiring"
+    return "current"
+
+
 def live_login():
-    oauth = (read_json(credentials_path(), {}) or {}).get("claudeAiOauth")
-    return oauth if isinstance(oauth, dict) and oauth.get("accessToken") else None
+    oauth = login_in(credentials_path()).oauth
+    return oauth if has_token(oauth) else None
 
 
 def live_profile():
-    profile = (read_json(profile_path(), {}) or {}).get("oauthAccount")
+    profile = read_object(profile_path()).get("oauthAccount")
     return profile if isinstance(profile, dict) else None
 
 
@@ -255,11 +348,18 @@ def quota_snapshot(email, cache, now_ms, status, retry_at=0):
             "fetchedAt": fetched_at, "status": status, "retryAt": retry_at}
 
 
+class UsageError(ValueError):
+    """A failed check whose message the panel can show as it is."""
+
+
+SIGN_IN_EXPIRED = "Sign-in expired. Use Renew to sign in again."
+
+
 def renew_slot(account, now_ms):
     oauth = account["claudeAiOauth"]
     refresh = oauth.get("refreshToken")
-    if not isinstance(refresh, str) or not refresh or int(oauth.get("refreshTokenExpiresAt") or 0) <= now_ms:
-        raise ValueError("Sign-in expired. Use + Add to sign in again.")
+    if not isinstance(refresh, str) or not refresh or millis(oauth, "refreshTokenExpiresAt") <= now_ms:
+        raise UsageError(SIGN_IN_EXPIRED)
     body = {"grant_type": "refresh_token", "refresh_token": refresh,
             "client_id": oauth.get("clientId") or CLAUDE_CLIENT_ID}
     scopes = oauth.get("scopes")
@@ -269,7 +369,7 @@ def renew_slot(account, now_ms):
         body["scope"] = scopes
     payload = oauth_json(TOKEN_ENDPOINT, body=body)
     if not isinstance(payload, dict):
-        raise ValueError("Token renewal returned an invalid answer.")
+        raise UsageError("Token renewal returned an invalid answer.")
     access = payload.get("access_token")
     rotated = payload.get("refresh_token") or refresh
     lifetime = payload.get("expires_in")
@@ -277,7 +377,7 @@ def renew_slot(account, now_ms):
             not isinstance(rotated, str) or not 0 < len(rotated) <= 16384 or
             isinstance(lifetime, bool) or not isinstance(lifetime, (int, float)) or
             not 0 < lifetime <= 86400):
-        raise ValueError("Token renewal returned an invalid answer.")
+        raise UsageError("Token renewal returned an invalid answer.")
     response_account = payload.get("account")
     remote = response_account.get("email_address") if isinstance(response_account, dict) else None
     if remote is None:
@@ -285,7 +385,7 @@ def renew_slot(account, now_ms):
         remote_account = identity.get("account") if isinstance(identity, dict) else None
         remote = remote_account.get("email") if isinstance(remote_account, dict) else None
     if not isinstance(remote, str) or remote.lower() != account["email"]:
-        raise ValueError("Renewed token belongs to a different or unknown account.")
+        raise UsageError("Renewed token belongs to a different or unknown account.")
     renewed = dict(oauth, accessToken=access, refreshToken=rotated,
                    expiresAt=now_ms + int(lifetime * 1000))
     refresh_lifetime = payload.get("refresh_token_expires_in")
@@ -296,9 +396,8 @@ def renew_slot(account, now_ms):
         renewed["scopes"] = response_scopes.split()
     elif isinstance(response_scopes, list) and all(isinstance(scope, str) for scope in response_scopes):
         renewed["scopes"] = response_scopes
-    updated = dict(account, claudeAiOauth=renewed)
-    write_json(slot_path(account["email"]), updated)
-    return updated["claudeAiOauth"]
+    write_slot(account["email"], renewed, account["oauthAccount"])
+    return renewed
 
 
 def cmd_usage(query, as_json):
@@ -325,25 +424,31 @@ def cmd_usage(query, as_json):
         retry_after = USAGE_RETRY_SECONDS
         try:
             oauth = account["claudeAiOauth"]
-            live = live_login()
-            live_email = identify(live, network=False) if live else ""
-            if live and not live_email:
-                live_email = identify(live)
-            if live and not live_email:
-                raise ValueError("Current account identity is unknown. Open Claude Code and try again.")
-            active = live_email == email
-            if active:
-                oauth = live
-            renewed = False
-            if int(oauth.get("expiresAt") or 0) <= now_ms:
+            pm_renews = account["pmRenews"]
+            active = False
+            if not pm_renews:
+                live = live_login()
+                live_email = identify(live, network=False) if live else ""
+                if live and not live_email:
+                    live_email = identify(live)
+                if live and not live_email:
+                    raise UsageError("Current account identity is unknown. Open Claude Code and try again.")
+                active = live_email == email
                 if active:
-                    raise ValueError("Active sign-in needs Claude Code to renew it.")
+                    oauth = live
+            renewable = not pm_renews and not active
+            if not has_token(oauth) or millis(oauth, "expiresAt") <= now_ms:
+                if pm_renews:
+                    raise UsageError(SIGN_IN_EXPIRED if sign_in_state(account, now_ms) == "expired"
+                                     else "Waiting for Everything App to renew this sign-in.")
+                if active:
+                    raise UsageError("Active sign-in needs Claude Code to renew it.")
                 oauth = renew_slot(account, now_ms)
-                renewed = True
+                renewable = False
             try:
                 usage = oauth_json(USAGE_ENDPOINT, token=oauth["accessToken"])
             except urllib.error.HTTPError as error:
-                if error.code != 401 or active or renewed:
+                if error.code != 401 or not renewable:
                     raise
                 error.close()
                 oauth = renew_slot(account, now_ms)
@@ -356,13 +461,13 @@ def cmd_usage(query, as_json):
         except urllib.error.HTTPError as error:
             if error.geturl() == TOKEN_ENDPOINT:
                 if error.code in (400, 401):
-                    status = "Token renewal was refused. Use + Add to sign in again."
+                    status = "Token renewal was refused. Use Renew to sign in again."
                 elif error.code == 403:
                     status = "Anthropic blocked token renewal. Retry later."
             elif error.geturl() == PROFILE_ENDPOINT:
                 status = "Could not verify the renewed account identity."
             elif error.code in (401, 403):
-                status = "Usage sign-in refused. Use + Add to sign in again."
+                status = "Usage sign-in refused. Use Renew to sign in again."
             if error.code == 429:
                 status = ("Anthropic is rate limiting token renewal." if error.geturl() == TOKEN_ENDPOINT
                           else "Anthropic is rate limiting usage checks.")
@@ -370,16 +475,10 @@ def cmd_usage(query, as_json):
                 if value.isdecimal():
                     retry_after = min(600, max(60, int(value)))
             error.close()
-        except ValueError as error:
-            message = str(error)
-            if message in ("Sign-in expired. Use + Add to sign in again.",
-                           "Token renewal returned an invalid answer.",
-                           "Renewed token belongs to a different or unknown account.",
-                           "Active sign-in needs Claude Code to renew it.",
-                           "Current account identity is unknown. Open Claude Code and try again."):
-                status = message
-            else:
-                status = "Anthropic returned invalid usage data."
+        except UsageError as error:
+            status = str(error)
+        except ValueError:
+            status = "Anthropic returned invalid usage data."
         except (urllib.error.URLError, OSError):
             pass
         retry_at = now_ms + retry_after * 1000
@@ -391,20 +490,21 @@ def cmd_usage(query, as_json):
 def identify(oauth, network=True):
     """The email the live token belongs to, or "" when it can not be told.
 
-    A saved token that is still the live one names its account outright. A
-    token Claude Code has since refreshed is asked of the profile endpoint,
+    A token that carries its account's UUID, or that is still a saved one,
+    names its account outright. Any other is asked of the profile endpoint,
     whose answer is cached by token so an open panel does not poll it.
     """
     key = token_key(oauth)
+    uuid = account_uuid(oauth)
     for account in saved_accounts():
-        if token_key(account["claudeAiOauth"]) == key:
+        if (uuid and account["uuid"] == uuid) or key in account["tokens"]:
             return account["email"]
     cache_path = state_dir() / ".identity-cache.json"
     cache = read_json(cache_path, {}) or {}
     cached = cache.get(key)
     if cached and time.time() - cached.get("at", 0) < IDENTITY_CACHE_SECONDS:
         return cached["email"]
-    expired = int(oauth.get("expiresAt") or 0) <= time.time() * 1000
+    expired = millis(oauth, "expiresAt") <= time.time() * 1000
     email = "" if expired or not network else ask_profile_endpoint(oauth["accessToken"])
     if email:
         write_json(cache_path, {key: {"email": email, "at": time.time()}})
@@ -438,13 +538,8 @@ def save_live(required=True):
     if not profile or str(profile.get("emailAddress") or "").lower() != email:
         # The profile in ~/.claude.json describes another account; keep the
         # saved one rather than pairing this token with the wrong name.
-        profile = (read_json(slot_path(email), {}) or {}).get("oauthAccount")
-    write_json(slot_path(email), {
-        "email": email,
-        "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "claudeAiOauth": oauth,
-        "oauthAccount": profile,
-    })
+        profile = read_object(slot_path(email)).get("oauthAccount")
+    write_slot(email, oauth, profile)
     return email
 
 
@@ -459,10 +554,15 @@ def find_account(query):
     return matches[0]
 
 
+def put_login(credentials, oauth):
+    # Read as late as possible: Claude Code and pm rewrite these files too.
+    data = read_object(credentials)
+    data["claudeAiOauth"] = oauth
+    write_json(credentials, data)
+
+
 def install(account):
-    credentials = read_json(credentials_path(), {}) or {}
-    credentials["claudeAiOauth"] = account["claudeAiOauth"]
-    write_json(credentials_path(), credentials)
+    put_login(credentials_path(), account["claudeAiOauth"])
     if account.get("oauthAccount"):
         # Read as late as possible: running sessions rewrite this file too.
         profile = read_json(profile_path())
@@ -479,7 +579,7 @@ def refresh_bar():
     reuses the transcript scan, which is the same for every account, and
     finishes in well under a second. It runs in the foreground: the widget
     shows the switch until it is done, and a detached run would die with the
-    terminal that `add` runs in.
+    terminal that a sign-in runs in.
     """
     cache = Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "omarchy/agent-usage/claude-limits.json"
     with contextlib.suppress(OSError):
@@ -498,19 +598,18 @@ def cmd_list(as_json):
     now_ms = time.time() * 1000
     rows = [{
         "email": a["email"],
-        "name": str((a.get("oauthAccount") or {}).get("displayName") or ""),
+        "name": str((a["oauthAccount"] or {}).get("displayName") or ""),
         "plan": plan_label(a["claudeAiOauth"]),
         "active": a["email"] == active,
-        # A slot left unused past this needs a fresh sign-in.
-        "signInExpiresAt": int(a["claudeAiOauth"].get("refreshTokenExpiresAt") or 0),
-        "signInExpired": 0 < int(a["claudeAiOauth"].get("refreshTokenExpiresAt") or 0) <= now_ms,
+        "signInExpiresAt": millis(a["claudeAiOauth"], "refreshTokenExpiresAt"),
+        "signInState": sign_in_state(a, now_ms),
     } for a in accounts]
     if as_json:
         print(json.dumps({"active": active, "accounts": rows}))
         return
     for row in rows:
         mark = "*" if row["active"] else " "
-        note = "  (sign-in expired)" if row["signInExpired"] else ""
+        note = "" if row["signInState"] == "current" else f"  (sign-in {row['signInState']})"
         print(f"{mark} {row['email']}  {row['plan']}{note}")
     if not rows:
         print("No saved accounts. Run `claude-account save`.")
@@ -528,17 +627,111 @@ def cmd_use(query):
     print(f"Switched Claude Code to {account['email']}. New sessions use it; restart running ones.")
 
 
+def on_end_signals(action):
+    for signum in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(signum, action)
+
+
+def leave(signum, _frame):
+    on_end_signals(signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
+def browser_sign_in(email=None):
+    """Sign in with the browser, apart from every login in use.
+
+    `claude auth login` replaces the login of its config folder, which running
+    sessions share, so it gets a folder of its own.
+    """
+    command = ["claude", "auth", "login", "--claudeai"]
+    if email:
+        command += ["--email", email]
+    # Python dies on a closed terminal's SIGHUP without cleaning up, which
+    # would leave a working login behind in the folder.
+    on_end_signals(leave)
+    with tempfile.TemporaryDirectory(prefix=".signin-", dir=state_dir()) as folder:
+        if subprocess.call(command, env=dict(os.environ, CLAUDE_CONFIG_DIR=folder)) != 0:
+            sys.exit("claude-account: sign-in did not finish. Nothing was changed.")
+        profile = read_object(Path(folder) / ".claude.json").get("oauthAccount")
+        login = login_in(Path(folder) / ".credentials.json", profile)
+    if not has_token(login.oauth) or not isinstance(profile, dict) \
+            or not isinstance(profile.get("emailAddress"), str) or not profile["emailAddress"]:
+        sys.exit("claude-account: the browser sign-in left no login. Nothing was changed.")
+    return login, profile
+
+
+def same_account(account, login, profile):
+    if account["uuid"] and login.uuid:
+        return account["uuid"] == login.uuid
+    return account["email"].lower() == profile["emailAddress"].lower()
+
+
+def file_sign_in(email, login, profile, install_if_signed_out=False):
+    """Put a new sign-in everywhere its account is held; True if that is live.
+
+    ~/.claude is written only when it holds this same account, or when it
+    holds none and the caller wants it filled.
+    """
+    live = login_in(credentials_path())
+    if live.uuid and login.uuid:
+        is_live = live.uuid == login.uuid
+    else:
+        is_live = has_token(live.oauth) and identify(live.oauth) == email
+    if install_if_signed_out and not has_token(live.oauth):
+        is_live = True
+    write_slot(email, login.oauth, profile)
+    for folder in folder_logins():
+        if login.uuid and folder.uuid == login.uuid:
+            put_login(folder.credentials, login.oauth)
+    if is_live:
+        install({"claudeAiOauth": login.oauth, "oauthAccount": profile})
+    # A refused check waits out its retry time there.
+    quota_cache_path(email).unlink(missing_ok=True)
+    return is_live
+
+
+def cmd_signin(query):
+    account = find_account(query)
+    email = account["email"]
+    print(f"Sign in as {email} in the browser that opens.")
+    login, profile = browser_sign_in(email)
+    if not same_account(account, login, profile):
+        sys.exit(f"claude-account: the browser signed in {profile['emailAddress']}, not {email}. "
+                 "Nothing was changed. Use a private window, or switch the claude.ai account "
+                 "in the browser, then try again.")
+    # The browser step is spent; a closed terminal must not stop the filing
+    # halfway.
+    on_end_signals(signal.SIG_IGN)
+    with locked():
+        is_live = file_sign_in(email, login, profile)
+    if is_live:
+        refresh_bar()
+        print(f"Renewed {email}, the account Claude Code is using.")
+    elif live_login():
+        print(f"Renewed {email}. Claude Code's current login was not changed.")
+    else:
+        print(f"Renewed {email}. Claude Code is signed out; click {email} in the Agents panel to use it.")
+
+
 def cmd_add():
     with locked():
         before = save_live(required=False)
     if before:
         print(f"Saved {before}. Sign in with the other account in the browser that opens.")
-    if subprocess.call(["claude", "auth", "login", "--claudeai"]) != 0:
-        sys.exit("claude-account: sign-in did not finish.")
+    login, profile = browser_sign_in()
+    on_end_signals(signal.SIG_IGN)
     with locked():
-        added = save_live()
-    refresh_bar()
-    print(f"Saved {added}; Claude Code is now using it.")
+        email = next((a["email"] for a in saved_accounts() if same_account(a, login, profile)),
+                     profile["emailAddress"].lower())
+        is_live = file_sign_in(email, login, profile, install_if_signed_out=True)
+    if is_live:
+        refresh_bar()
+        print(f"Saved {email}, the account Claude Code is using.")
+        if email == before:
+            print("To add a different account, use a private window or switch the claude.ai "
+                  "account in the browser.")
+    else:
+        print(f"Saved {email}. Click it in the Agents panel to switch to it.")
 
 
 def main(argv):
@@ -549,6 +742,8 @@ def main(argv):
         cmd_use(argv[1])
     elif command == "usage" and len(argv) == 3 and argv[2] == "--json":
         cmd_usage(argv[1], True)
+    elif command == "signin" and len(argv) == 2:
+        cmd_signin(argv[1])
     elif command == "add":
         cmd_add()
     elif command == "save":

@@ -16,11 +16,11 @@ PROFILE = "https://api.anthropic.com/api/oauth/profile"
 USAGE = "https://api.anthropic.com/api/oauth/usage"
 
 
-def login(name, expired=False):
+def login(name, expired=False, **fields):
     now = int(time.time() * 1000)
     return {"accessToken": "access-" + name, "refreshToken": "refresh-" + name,
             "expiresAt": now - 1000 if expired else now + 3_600_000,
-            "refreshTokenExpiresAt": now + 86_400_000, "scopes": ["user:profile"]}
+            "refreshTokenExpiresAt": now + 86_400_000, "scopes": ["user:profile"], **fields}
 
 
 def usage(general=53, fable=96):
@@ -40,8 +40,10 @@ class ClaudeUsageTests(unittest.TestCase):
         self.state.mkdir(parents=True)
         self.cache = self.home / "cache"
         self.env = {"HOME": str(self.home), "XDG_STATE_HOME": str(self.home / "state"),
-                    "XDG_CACHE_HOME": str(self.cache)}
-        self.code = runpy.run_path(str(SCRIPT))["main"]
+                    "XDG_CACHE_HOME": str(self.cache), "CLAUDE_CONFIG_DIR": ""}
+        # The script takes its home as it loads.
+        with mock.patch.dict(os.environ, self.env):
+            self.code = runpy.run_path(str(SCRIPT))["main"]
         self.globals = self.code.__globals__
         self.live = self.claude / ".credentials.json"
         self.profile = self.home / ".claude.json"
@@ -56,6 +58,16 @@ class ClaudeUsageTests(unittest.TestCase):
     def slot(self, email, oauth):
         (self.state / (email + ".json")).write_text(json.dumps({"email": email,
             "claudeAiOauth": oauth, "oauthAccount": {"emailAddress": email}}))
+
+    def pm_holds_b(self, slot, folder):
+        """B in a stale slot and in the folder Everything App's pm renews."""
+        account = {"emailAddress": "b@example.com", "accountUuid": "uuid-b"}
+        (self.state / "b@example.com.json").write_text(json.dumps({
+            "email": "b@example.com", "claudeAiOauth": slot, "oauthAccount": account}))
+        path = self.home / ".claude-accounts/work"
+        path.mkdir(parents=True, exist_ok=True)
+        (path / ".credentials.json").write_text(json.dumps({"claudeAiOauth": folder}))
+        (path / ".claude.json").write_text(json.dumps({"oauthAccount": account}))
 
     def command(self, email, service):
         output = io.StringIO()
@@ -178,6 +190,40 @@ class ClaudeUsageTests(unittest.TestCase):
         self.assertIn("blocked token renewal", result["status"])
         self.assertNotIn("sign in", result["status"].lower())
         self.assertEqual((self.state / "b@example.com.json").read_bytes(), before)
+
+    def test_an_account_pm_renews_is_read_with_pms_token(self):
+        self.pm_holds_b(slot=login("b", expired=True), folder=login("b-renewed"))
+        calls = []
+
+        def service(url, token=None, body=None):
+            calls.append((url, token))
+            return usage()
+
+        self.assertEqual(self.command("b", service)["status"], "ok")
+        self.assertEqual(calls, [(USAGE, "access-b-renewed")])
+
+    def test_an_account_pm_renews_is_never_renewed_here(self):
+        lapsed = int(time.time() * 1000) - 1000
+
+        def refused(url, token=None, body=None):
+            if url != USAGE:
+                self.fail("spent the refresh token pm owns")
+            raise urllib.error.HTTPError(url, 401, "", {}, None)
+
+        for folder, status in (
+                (login("b", expired=True), "Waiting for Everything App"),
+                ({}, "Waiting for Everything App"),
+                (login("b", expired=True, refreshTokenExpiresAt=lapsed), "Sign-in expired. Use Renew"),
+                (login("b"), "Usage sign-in refused. Use Renew")):
+            with self.subTest(status=status, folder=folder):
+                self.pm_holds_b(slot=folder or login("b", expired=True), folder=folder)
+                for cached in self.cache.glob("claude-accounts/*.json"):
+                    cached.unlink()
+                before = (self.state / "b@example.com.json").read_bytes()
+                result = self.command("b", refused)
+                self.assertTrue(result["stale"])
+                self.assertIn(status, result["status"])
+                self.assertEqual((self.state / "b@example.com.json").read_bytes(), before)
 
     def test_invalid_payload_and_elapsed_reset_never_show_full_allowance(self):
         calls = []

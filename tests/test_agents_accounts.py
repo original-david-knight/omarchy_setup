@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 from test_meeting_panel import WINDOW_HOST
@@ -16,7 +17,8 @@ PANEL = ROOT / "omarchy/.config/omarchy/plugins/david.agents/Panel.qml"
 SHELL = Path.home() / ".local/share/omarchy/shell"
 STOCK = Path("/usr/share/omarchy/shell/plugins/agents/Panel.qml")
 
-# Two saved accounts; `use` makes the named one active and logs the call.
+# Two saved accounts, B's sign-in ending soon until it is the active one; `use`
+# makes the named one active and logs the call. A sign-in fails.
 ACCOUNTS = """#!/usr/bin/env python3
 import json, os, pathlib, sys
 state = pathlib.Path(os.environ["AGENTS_TEST_ACTIVE"])
@@ -35,10 +37,23 @@ if sys.argv[1:2] == ["usage"]:
          "resetsAt": os.environ["AGENTS_TEST_RESET"]}],
         "stale": False, "fetchedAt": 1, "status": "ok", "retryAt": 0}))
     sys.exit(0)
+if sys.argv[1:2] in (["signin"], ["add"]):
+    print("could not run " + " ".join(sys.argv[1:]), flush=True)
+    sys.exit(1)
 active = state.read_text()
+soon = active != "b@example.com"
+ends = json.loads(os.environ["AGENTS_TEST_SIGN_IN_ENDS"])
 print(json.dumps({"active": active, "accounts": [
-    {"email": e, "plan": "Max 20x", "active": e == active, "signInExpired": False}
-    for e in ("a@example.com", "b@example.com")]}))
+    {"email": "a@example.com", "plan": "Max 20x", "active": active == "a@example.com",
+     "signInState": "current", "signInExpiresAt": ends["later"]},
+    {"email": "b@example.com", "plan": "Max 20x", "active": active == "b@example.com",
+     "signInState": "expiring" if soon else "current", "signInExpiresAt": ends["soon" if soon else "later"]}]}))
+"""
+
+TERMINAL = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["AGENTS_TEST_TERMINAL_LOG"], "a") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
 """
 
 AGY_QUOTA = """#!/usr/bin/env python3
@@ -106,6 +121,9 @@ class AgentsAccountsTests(unittest.TestCase):
             agy_cli = home_bin / "agy-quota"
             agy_cli.write_text(AGY_QUOTA)
             agy_cli.chmod(0o755)
+            terminal = home_bin / "omarchy-launch-terminal"
+            terminal.write_text(TERMINAL)
+            terminal.chmod(0o755)
             update = home_bin / "omarchy-agent-usage-update"
             update.write_text("#!/bin/sh\nexit 0\n")
             update.chmod(0o755)
@@ -133,6 +151,12 @@ class AgentsAccountsTests(unittest.TestCase):
             active.write_text("a@example.com")
             log = workspace / "commands.log"
             log.write_text("")
+            terminal_log = workspace / "terminal.log"
+            terminal_log.write_text("")
+            # Noon, so that the test means the same dates at any hour.
+            noon = datetime.datetime.now().replace(hour=12, minute=0, second=0, microsecond=0)
+            sign_in_ends = {name: int((noon + datetime.timedelta(days=days)).timestamp() * 1000)
+                            for name, days in (("soon", 4), ("later", 20))}
             for name in ("runtime", "config", "cache"):
                 (workspace / name).mkdir()
 
@@ -145,6 +169,8 @@ class AgentsAccountsTests(unittest.TestCase):
                 "XDG_CACHE_HOME": str(workspace / "cache"),
                 "XDG_STATE_HOME": str(workspace / "state"),
                 "AGENTS_TEST_ACTIVE": str(active), "AGENTS_TEST_LOG": str(log),
+                "AGENTS_TEST_TERMINAL_LOG": str(terminal_log),
+                "AGENTS_TEST_SIGN_IN_ENDS": json.dumps(sign_in_ends),
                 "AGENTS_TEST_RESET": reset,
                 "AGENTS_TEST_AGY_WEEKLY_RESET": agy_weekly_reset,
                 "AGENTS_TEST_AGY_SESSION_RESET": agy_session_reset,
@@ -162,6 +188,23 @@ class AgentsAccountsTests(unittest.TestCase):
             self.assertNotIn("TypeError", output)
             self.assertNotIn("ReferenceError", output)
             self.assertEqual(log.read_text(), "usage b@example.com\nuse b@example.com\n")
+            self.check_terminals(terminal_log, env)
+
+    def check_terminals(self, terminal_log, env):
+        """Renew, an expired account and + Add each open one terminal, which
+        keeps a failure on screen until Enter."""
+        deadline = time.time() + 5
+        while len(terminal_log.read_text().splitlines()) < 3 and time.time() < deadline:
+            time.sleep(0.05)
+        commands = [json.loads(line) for line in terminal_log.read_text().splitlines()]
+        self.assertEqual(sorted(command[4:] for command in commands),
+                         [["add"], ["signin", "b@example.com"], ["signin", "c@example.com"]])
+        for command in commands:
+            shell = subprocess.Popen(command, env=env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.assertEqual(shell.stdout.readline(), "could not run " + " ".join(command[4:]) + "\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                shell.wait(timeout=0.3)
+            shell.communicate("\n", timeout=5)
 
 
 if __name__ == "__main__":
