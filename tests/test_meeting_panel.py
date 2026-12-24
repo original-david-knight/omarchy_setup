@@ -19,6 +19,7 @@ Item {
   property var owner: null
   property QtObject bar: null
   property bool open: false
+  property int padding: 14
   property Item focusTarget: null
   property int contentWidth: 390
   property int contentHeight: 760
