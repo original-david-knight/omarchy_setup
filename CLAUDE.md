@@ -136,7 +136,8 @@ and the would-be victim. See `docs/herdr-oom-guard.md`.
 `claude-rm-gate` (`bin`) is a Claude Code `PermissionRequest` hook. Claude Code
 asks about some `rm` commands even with `--dangerously-skip-permissions`; the
 hook answers at once. It approves deletes inside the `SCRATCH` directories
-listed at the top of the script and denies the rest with a rewrite hint.
+listed at the top of the script, denies targets it cannot follow with a
+rewrite hint, and leaves dangerous full literal paths to the user's prompt.
 `install_claude_rm_gate.sh` installs `shfmt`, which it parses with, and
 registers it in `~/.claude/settings.json`. See `docs/claude-rm-gate.md`.
 

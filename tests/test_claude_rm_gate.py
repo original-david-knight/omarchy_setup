@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -47,10 +48,26 @@ class ClaudeRmGateTest(unittest.TestCase):
 
     def test_denies_targets_outside_scratch(self):
         self.check("deny", [
-            "rm -rf ~", "rm -rf /", "rm -rf $HOME/*", "D=/home; rm -rf $D/*", "rm -rf /tmpfoo/*",
-            "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "D=/tmp; rm -rf $D/*", "cd /tmp; rm -rf *",
-            f"rm -rf {self.dir}/../../home/*", f"D={self.dir}; rm -f $D/*; rm -rf ~/x",
+            "rm -rf $HOME/*", "D=/home; rm -rf $D/*", "D=/tmp; rm -rf $D/*", "cd /tmp; rm -rf *",
+            f"D={self.dir}/..; rm -rf $D/../home/*", f"D={self.dir}; rm -f $D/*; rm -rf ~/x",
         ])
+
+    def test_asks_the_user_when_the_path_is_already_spelled_out(self):
+        for command in [
+            "rm -rf ~", "rm -rf /", "rm -rf -- /home/*", "rm -rf /tmpfoo/*", "echo hi; rm -rf /home/x",
+            "rm -rf /tmp", "rm -rf /tmp/", "rm -rf /tmp/*", "sudo rm -rf /etc/x",
+            f"rm -rf {self.dir}/../../home/*",
+        ]:
+            with self.subTest(command=command):
+                self.assertIsNone(ask(command))
+
+    def test_leaves_the_prompt_alone_when_shfmt_is_missing(self):
+        request = {"tool_name": "Bash", "permission_mode": "bypassPermissions", "cwd": "/home",
+                   "tool_input": {"command": "rm -rf $F/*"}}
+        result = subprocess.run([sys.executable, str(SCRIPT)], input=json.dumps(request),
+                                capture_output=True, text=True, env={"PATH": self.dir})
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn(result.returncode, (0, 2))
 
     def test_denies_when_the_variable_may_be_empty_or_changed(self):
         d = self.dir
@@ -89,24 +106,24 @@ class ClaudeRmGateTest(unittest.TestCase):
     def test_denies_rm_it_cannot_follow(self):
         d = self.dir
         self.check("deny", [
-            f"rm -f {d}/x; sudo rm -rf /home/x",
+            f"rm -f {d}/x; sudo rm -rf $D/x",
             f"rm -f {d}/x; bash -c 'rm -rf $D/*'",
             f"rm -f {d}/x; ls | xargs rm -rf",
             f"rm -f {d}/x; bash <<X\nrm -rf /home/x\nX",
-            f"rm -f {d}/x; echo $(rm -rf /home/x)",
-            f"rm -f {d}/x; f() {{ rm -rf /home/x; }}; f",
-            f"rm -f {d}/x; case a in a) rm -rf /home/x;; esac",
+            f"D={d}; rm -f {d}/x; echo $(rm -rf $D/x)",
+            f"D={d}; f() {{ rm -rf $D/x; }}; f",
+            f"D={d}; case a in a) rm -rf $D/x;; esac",
             f"rm -f {d}/x; t() {{ \"$@\"; }}; t rm -rf /home/x",
-            f"rm -f {d}/x; \\rm -rf /home/x",
+            f"rm -f {d}/x; \\rm -rf $D/x",
             f"R=rm; rm -f {d}/x; $R -rf /home/x",
-            f"rm -f {d}/x; /bin/rm -rf /home/x",
-            f"rm -f {d}/x; time rm -rf /home/x",
+            f"D=/home; rm -f {d}/x; /bin/rm -rf $D/x",
+            f"D=/home; rm -f {d}/x; time rm -rf $D/x",
             "rm -rf 'unterminated",
         ])
 
     def test_denies_scratch_paths_that_link_elsewhere(self):
         Path(self.dir, "link").symlink_to("/home")
-        self.check("deny", [f"rm -rf {self.dir}/link/*", f"cd {self.dir}/link; rm -rf *"])
+        self.check("deny", [f"D={self.dir}/link; rm -rf $D/*", f"cd {self.dir}/link; rm -rf *"])
         self.check("allow", [f"rm -f {self.dir}/link"])
 
     def test_denial_tells_claude_what_to_do(self):

@@ -2,8 +2,9 @@
 """Answer Claude Code's dangerous-rm prompt in bypass mode, so no session waits on it.
 
 A PermissionRequest hook. It approves a command when every rm target provably
-lies inside a scratch directory, and otherwise denies it with a rewrite hint.
-Anything it cannot follow counts as unproven. See docs/claude-rm-gate.md.
+lies inside a scratch directory. It denies one it cannot follow, with a rewrite
+hint. A command that already names its targets in full still reaches the user.
+See docs/claude-rm-gate.md.
 """
 
 import json
@@ -16,12 +17,12 @@ HOME = os.path.expanduser("~")
 SCRATCH = ["/tmp", "/var/tmp", "/data/tmp", "/data/claude/tmp", f"{HOME}/.cache/claude/tmp"]
 
 HINT = (
-    "claude-rm-gate denied this command, and none of it ran: {why}. The user is not being "
-    "asked, so do not wait. Deletes are approved automatically only inside "
+    "claude-rm-gate denied this command, and none of it ran: {why}. The user was not "
+    "asked. Deletes are approved automatically only inside "
     + ", ".join(SCRATCH) + ". To delete something else that the task calls for, run the rm "
     "without a cd and spell out the full literal path, or write \"${{VAR:?}}\"/... so an empty "
-    "variable stops the shell. If the target really is a home, system or whole workspace "
-    "directory, leave it and tell the user."
+    "variable stops the shell. A full literal path that is still dangerous goes to the user to "
+    "decide, so use one only for a delete the task needs."
 )
 
 RM = {"rm", "rmdir"}
@@ -282,16 +283,33 @@ def is_rm(node):
     return node.get("Type") == "CallExpr" and os.path.basename(command_name(node) or "") in RM
 
 
-def judge(command, cwd):
-    """Raise Unproven unless every rm in command stays inside the scratch directories."""
-    try:
-        parsed = subprocess.run(["shfmt", "--language-dialect", "bash", "--to-json"], input=command,
-                                capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise Unproven(f"shfmt could not check it ({error})")
+def parse(command):
+    parsed = subprocess.run(["shfmt", "--language-dialect", "bash", "--to-json"], input=command,
+                            capture_output=True, text=True, timeout=5)
     if parsed.returncode:
         raise Unproven("it does not parse as bash")
-    tree = json.loads(parsed.stdout)
+    return json.loads(parsed.stdout)
+
+
+def spelled_out(tree):
+    """Whether every rm already names full literal paths, so no rewrite could make it clearer."""
+    plain = set()
+    for call in (n for n in walk(tree) if n.get("Type") == "CallExpr"):
+        args = call.get("Args", [])
+        if command_name(call) == "sudo":
+            args = args[1:]
+        if args and os.path.basename(literal(args[0]) or "") in RM:
+            targets = [literal(arg) for arg in args[1:]]
+            if not all(t and t.startswith(("/", "-")) for t in targets):
+                return False
+            plain.update(id(n) for n in walk(args))
+    # Any other mention may be an rm run through a variable, a heredoc or another command.
+    return not any(RM_WORD.search(n.get("Value", "")) for n in walk(tree)
+                   if n.get("Type") in ("Lit", "SglQuoted") and id(n) not in plain)
+
+
+def judge(tree, cwd):
+    """Raise Unproven unless every rm in tree stays inside the scratch directories."""
     script = Script(tree, cwd)
     script.block(tree.get("Stmts"), script.state)
     if script.checked == 0 or script.checked != sum(map(is_rm, walk(tree))):
@@ -304,13 +322,15 @@ def main():
     if (request.get("tool_name") != "Bash" or request.get("permission_mode") != "bypassPermissions"
             or not RM_WORD.search(command)):
         return
+    tree = None
     try:
-        judge(command, request.get("cwd"))
+        tree = parse(command)
+        judge(tree, request.get("cwd"))
         decision = {"behavior": "allow"}
     except Unproven as why:
+        if tree and spelled_out(tree):
+            return
         decision = {"behavior": "deny", "message": HINT.format(why=why)}
-    except Exception as error:
-        decision = {"behavior": "deny", "message": HINT.format(why=f"the check failed ({error!r})")}
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
 
 
