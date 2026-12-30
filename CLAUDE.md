@@ -133,6 +133,13 @@ largest pane job (one command or agent tool call, across scopes). It also warns
 when the RAM-backed `/tmp` passes 8 GiB. `herdr-oom-guard check` shows the state
 and the would-be victim. See `docs/herdr-oom-guard.md`.
 
+`claude-rm-gate` (`bin`) is a Claude Code `PermissionRequest` hook. Claude Code
+asks about some `rm` commands even with `--dangerously-skip-permissions`; the
+hook answers at once. It approves deletes inside the `SCRATCH` directories
+listed at the top of the script and denies the rest with a rewrite hint.
+`install_claude_rm_gate.sh` installs `shfmt`, which it parses with, and
+registers it in `~/.claude/settings.json`. See `docs/claude-rm-gate.md`.
+
 `tailscale-keepalive` (`bin`, run by `tailscale-keepalive.service` in
 `desktop`, enabled by `activate.sh`) keeps the machine on the tailnet, since
 sshd only listens there. It runs `tailscale up` when Tailscale is stopped and

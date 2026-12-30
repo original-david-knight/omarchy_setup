@@ -148,6 +148,15 @@
       ]
     },
     {
+      "id": "install_claude_rm_gate",
+      "label": "Keep Claude Code from waiting on dangerous-rm prompts",
+      "script": "install_claude_rm_gate.sh",
+      "requires": [
+        "public.check_baseline",
+        "public.update_omarchy"
+      ]
+    },
+    {
       "id": "install_meeting",
       "label": "Install the meeting widget and desktop light access",
       "script": "install_meeting.sh",

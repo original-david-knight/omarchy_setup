@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Answer Claude Code's dangerous-rm prompt in bypass mode, so no session waits on it.
+
+A PermissionRequest hook. It approves a command when every rm target provably
+lies inside a scratch directory, and otherwise denies it with a rewrite hint.
+Anything it cannot follow counts as unproven. See docs/claude-rm-gate.md.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+HOME = os.path.expanduser("~")
+SCRATCH = ["/tmp", "/var/tmp", "/data/tmp", "/data/claude/tmp", f"{HOME}/.cache/claude/tmp"]
+
+HINT = (
+    "claude-rm-gate denied this command, and none of it ran: {why}. The user is not being "
+    "asked, so do not wait. Deletes are approved automatically only inside "
+    + ", ".join(SCRATCH) + ". To delete something else that the task calls for, run the rm "
+    "without a cd and spell out the full literal path, or write \"${{VAR:?}}\"/... so an empty "
+    "variable stops the shell. If the target really is a home, system or whole workspace "
+    "directory, leave it and tell the user."
+)
+
+RM = {"rm", "rmdir"}
+RM_WORD = re.compile(r"(?<![\w.-])(?:rm|rmdir)(?![\w.=-])")
+SHELLS = {"bash", "sh", "zsh", "dash", "ssh", "xargs", "sudo", "env"}
+# These can change any variable or the directory in ways the text does not show.
+OPAQUE = {"eval", "source", ".", "pushd", "popd", "read", "mapfile", "readarray",
+          "printf", "getopts", "unset", "alias", "trap", "builtin", "command", "let"}
+
+
+class Unproven(Exception):
+    pass
+
+
+def walk(node):
+    if isinstance(node, dict):
+        yield node
+        for value in node.values():
+            yield from walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from walk(value)
+
+
+def literal(word):
+    """The text of a word with no expansions, or None."""
+    return resolve(word, {})
+
+
+def resolve(word, variables):
+    """The text a word expands to, or None when that is not certain."""
+    out = []
+
+    def add(parts, quoted):
+        for index, part in enumerate(parts):
+            kind = part["Type"]
+            if kind == "Lit":
+                text = part.get("Value", "")
+                if "\\" in text:
+                    return False
+                if not quoted and not out and index == 0 and text.startswith("~"):
+                    if text != "~" and not text.startswith("~/"):
+                        return False
+                    text = HOME + text[1:]
+                out.append(text)
+            elif kind == "SglQuoted" and not part.get("Dollar"):
+                out.append(part.get("Value", ""))
+            elif kind == "DblQuoted" and not part.get("Dollar"):
+                if not add(part.get("Parts", []), True):
+                    return False
+            elif kind == "ParamExp":
+                extra = set(part) - {"Type", "Pos", "End", "Dollar", "Rbrace", "Short", "Param", "Exp"}
+                value = variables.get(part["Param"]["Value"])
+                if extra or value is None or part.get("Exp", {}).get("Op", ":?") != ":?":
+                    return False
+                if not quoted and re.search(r"[\s*?\[]", value):
+                    return False
+                out.append(value)
+            else:
+                return False
+        return True
+
+    return "".join(out) if add(word.get("Parts", []), False) else None
+
+
+def command_name(call):
+    """The command a call runs, or None. Reads \\rm, which skips aliases, as rm."""
+    args = call.get("Args")
+    if not args:
+        return None
+    parts = args[0].get("Parts", [])
+    if len(parts) == 1 and parts[0]["Type"] == "Lit":
+        return parts[0].get("Value", "").replace("\\", "")
+    return literal(args[0])
+
+
+def check_target(text, cwd):
+    if text is None:
+        raise Unproven("an rm target is not a plain path that can be read from the command")
+    if not text.startswith("/"):
+        if cwd is None:
+            raise Unproven(f"it is unclear which directory '{text}' is relative to")
+        text = f"{cwd}/{text}"
+    if ".." in text.split("/"):
+        raise Unproven(f"'{text}' contains '..'")
+    parent, name = os.path.split(re.sub(r"/+", "/", text).rstrip("/"))
+    if re.search(r"[*?\[{]", parent):
+        raise Unproven(f"'{text}' has a wildcard before its last component")
+    parent = os.path.realpath(parent)
+    for root in map(os.path.realpath, SCRATCH):
+        if parent == root and not re.sub(r"[*?.]", "", name):
+            raise Unproven(f"'{text}' would empty all of {root}, which running programs share")
+        if parent == root or parent.startswith(root + "/"):
+            return
+    raise Unproven(f"'{text}' is not inside a scratch directory")
+
+
+def join(a, b):
+    """What is still certain when either of two states may hold."""
+    return {
+        "vars": {k: v for k, v in a["vars"].items() if b["vars"].get(k) == v},
+        "cwd": a["cwd"] if a["cwd"] == b["cwd"] else None,
+    }
+
+
+def forget(state, node):
+    """The state once any part of node may have run, any number of times."""
+    names, cwd = set(), state["cwd"]
+    for n in walk(node):
+        if "Assigns" in n or n.get("Type") == "DeclClause":
+            names |= {a["Name"]["Value"] for a in n.get("Assigns", []) + n.get("Args", []) if "Name" in a}
+        if n.get("Type") == "WordIter":
+            names.add(n["Name"]["Value"])
+        if n.get("Type") == "CallExpr" and n.get("Args"):
+            command = command_name(n)
+            if command is None or command in OPAQUE:
+                return {"vars": {}, "cwd": None}
+            if command == "cd":
+                cwd = None
+    return {"vars": {k: v for k, v in state["vars"].items() if k not in names}, "cwd": cwd}
+
+
+class Script:
+    def __init__(self, tree, cwd):
+        self.checked = 0
+        self.state = {"vars": {"HOME": HOME}, "cwd": cwd}
+        # A function can run at any later call, so its effects are never certain.
+        self.functions = [n for n in walk(tree) if n.get("Type") == "FuncDecl"]
+        self.names = {f["Name"]["Value"] for f in self.functions}
+        # Arithmetic such as ((F=1)) or $((F++)) assigns from inside any word.
+        self.arithmetic = {
+            w.get("Value") for n in walk(tree) if n.get("Type") in ("BinaryArithm", "UnaryArithm")
+            for w in walk(n.get("X")) if w.get("Type") == "Lit"
+        }
+
+    def block(self, stmts, state):
+        for stmt in stmts or []:
+            _, state = self.stmt(stmt, state)
+        return state
+
+    def stmt(self, stmt, state):
+        """Returns the state if the statement succeeded, and the state either way."""
+        cmd = stmt.get("Cmd")
+        if cmd is None:
+            return state, state
+        kind = cmd["Type"]
+        if kind == "CallExpr":
+            result = self.call(stmt, cmd, state)
+        elif kind == "BinaryCmd":
+            result = self.binary(cmd, state)
+        elif kind == "Block":
+            after = self.block(cmd["Stmts"], state)
+            result = after, after
+        elif kind == "Subshell":
+            self.block(cmd["Stmts"], state)
+            result = state, state
+        else:
+            # Loops, conditionals and the rest: judge each rm inside with only
+            # what no part of the construct can change.
+            after = forget(state, cmd)
+            for inner in self.bodies(cmd):
+                self.block(inner, after)
+            result = after, after
+        if stmt.get("Background"):
+            return state, state
+        if stmt.get("Negated"):
+            return result[1], result[1]
+        return result
+
+    def bodies(self, cmd):
+        if cmd["Type"] == "FuncDecl":
+            return
+        for key in ("Cond", "Then", "Do"):
+            if cmd.get(key):
+                yield cmd[key]
+        if cmd.get("Else"):
+            yield from self.bodies({"Type": "IfClause", **cmd["Else"]})
+
+    def binary(self, cmd, state):
+        op = cmd["Op"]
+        if op not in ("&&", "||"):
+            self.stmt(cmd["X"], state)
+            self.stmt(cmd["Y"], state)
+            return state, state
+        ok, after = self.stmt(cmd["X"], state)
+        right_ok, right_after = self.stmt(cmd["Y"], ok if op == "&&" else after)
+        if op == "&&":
+            return right_ok, join(after, right_after)
+        args = (cmd["Y"].get("Cmd") or {}).get("Args")
+        if args and "exit" not in self.names and literal(args[0]) == "exit":
+            return ok, ok
+        return join(ok, right_ok), join(ok, right_after)
+
+    def call(self, stmt, cmd, state):
+        args = cmd.get("Args", [])
+        if not args:
+            variables = dict(state["vars"])
+            for assign in cmd.get("Assigns", []):
+                name = assign["Name"]["Value"]
+                if name in ("IFS", "HOME"):
+                    raise Unproven(f"it sets {name}")
+                plain = not (set(assign) & {"Append", "Index", "Array", "Naked"})
+                value = resolve(assign.get("Value", {}), variables) if plain else None
+                variables.pop(name, None)
+                if value in RM:
+                    raise Unproven("it stores rm in a variable")
+                if value is not None and name not in self.arithmetic:
+                    variables[name] = value
+            after = {"vars": variables, "cwd": state["cwd"]}
+            return after, after
+
+        name = command_name(cmd)
+        if name in self.names:
+            self.no_hidden_rm(stmt, args)
+            after = state
+            for function in self.functions:
+                after = forget(after, function["Body"])
+            return after, after
+        if name is None or name in OPAQUE:
+            self.no_hidden_rm(stmt, args)
+            after = {"vars": {}, "cwd": None}
+            return after, after
+        if os.path.basename(name) in RM:
+            self.remove(args[1:], state)
+            return state, state
+        self.no_hidden_rm(stmt, args)
+        if name == "cd":
+            target = resolve(args[1], state["vars"]) if len(args) == 2 else None
+            if target is None or target.startswith("-") or re.search(r"[*?\[{]", target):
+                ok = {**state, "cwd": None}
+                return ok, ok
+            if not target.startswith("/"):
+                target = state["cwd"] and f"{state['cwd']}/{target}"
+            ok = {**state, "cwd": target and os.path.realpath(target)}
+            return ok, ok if target and os.path.isdir(target) else join(state, ok)
+        return state, state
+
+    def remove(self, args, state):
+        self.checked += 1
+        options = True
+        for arg in args:
+            text = resolve(arg, state["vars"])
+            if options and text == "--":
+                options = False
+            elif not (options and text and text.startswith("-")):
+                check_target(text, state["cwd"])
+
+    def no_hidden_rm(self, stmt, args):
+        """Refuse rm run through another program, such as xargs, sudo or bash -c."""
+        words = [n.get("Value", "") for a in args[1:] for n in walk(a) if n.get("Type") in ("Lit", "SglQuoted")]
+        if literal(args[0]) in SHELLS:
+            words += [n.get("Value", "") for r in stmt.get("Redirs", []) for n in walk(r) if n.get("Type") == "Lit"]
+        if any(RM_WORD.search(w) for w in words):
+            raise Unproven("rm appears inside another command's arguments")
+
+
+def is_rm(node):
+    return node.get("Type") == "CallExpr" and os.path.basename(command_name(node) or "") in RM
+
+
+def judge(command, cwd):
+    """Raise Unproven unless every rm in command stays inside the scratch directories."""
+    try:
+        parsed = subprocess.run(["shfmt", "--language-dialect", "bash", "--to-json"], input=command,
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Unproven(f"shfmt could not check it ({error})")
+    if parsed.returncode:
+        raise Unproven("it does not parse as bash")
+    tree = json.loads(parsed.stdout)
+    script = Script(tree, cwd)
+    script.block(tree.get("Stmts"), script.state)
+    if script.checked == 0 or script.checked != sum(map(is_rm, walk(tree))):
+        raise Unproven("it runs rm somewhere this check does not follow, such as a function or $(...)")
+
+
+def main():
+    request = json.load(sys.stdin)
+    command = request.get("tool_input", {}).get("command", "")
+    if (request.get("tool_name") != "Bash" or request.get("permission_mode") != "bypassPermissions"
+            or not RM_WORD.search(command)):
+        return
+    try:
+        judge(command, request.get("cwd"))
+        decision = {"behavior": "allow"}
+    except Unproven as why:
+        decision = {"behavior": "deny", "message": HINT.format(why=why)}
+    except Exception as error:
+        decision = {"behavior": "deny", "message": HINT.format(why=f"the check failed ({error!r})")}
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}))
+
+
+if __name__ == "__main__":
+    main()
